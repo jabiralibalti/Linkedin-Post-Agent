@@ -1,11 +1,16 @@
 """
 LINKPILOT AI - Intelligent LinkedIn Post Agent
-Streamlit + Groq API + official LinkedIn API (OAuth 2.0, Posts API).
+Streamlit + Groq API + official LinkedIn API (OAuth 2.0, Posts / Images / Videos API).
 
 Secrets (Streamlit Secrets or environment variables):
   GROQ_API_KEY, LINKEDIN_CLIENT_ID, LINKEDIN_CLIENT_SECRET, LINKEDIN_REDIRECT_URI
 Optional:
   GROQ_MODEL, LINKEDIN_API_VERSION
+
+Media note: videos up to 200 MB need Streamlit's default upload limit (200 MB).
+To change it, add to .streamlit/config.toml:
+  [server]
+  maxUploadSize = 200
 """
 from __future__ import annotations
 
@@ -20,6 +25,7 @@ import threading
 import time
 import uuid
 from datetime import datetime
+from typing import Callable
 from urllib.parse import quote, urlencode
 
 import groq
@@ -49,11 +55,26 @@ LINKEDIN_AUTH_URL = "https://www.linkedin.com/oauth/v2/authorization"
 LINKEDIN_TOKEN_URL = "https://www.linkedin.com/oauth/v2/accessToken"
 LINKEDIN_USERINFO_URL = "https://api.linkedin.com/v2/userinfo"
 LINKEDIN_POSTS_URL = "https://api.linkedin.com/rest/posts"
+LINKEDIN_IMAGES_URL = "https://api.linkedin.com/rest/images"
+LINKEDIN_VIDEOS_URL = "https://api.linkedin.com/rest/videos"
 LINKEDIN_SCOPES = "openid profile w_member_social"
 DEFAULT_LINKEDIN_VERSION = "202607"  # YYYYMM; override with LINKEDIN_API_VERSION
 LINKEDIN_CHAR_LIMIT = 3000
 REQUEST_TIMEOUT = 25
+UPLOAD_TIMEOUT = 180
 OAUTH_STATE_TTL = 15 * 60
+
+# Media limits
+IMAGE_EXTS = {"jpg", "jpeg", "png", "gif"}
+VIDEO_EXTS = {"mp4"}
+MEDIA_TYPES = sorted(IMAGE_EXTS | VIDEO_EXTS)
+MIME_BY_EXT = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png",
+               "gif": "image/gif", "mp4": "video/mp4"}
+MAX_IMAGES = 9
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+MAX_VIDEO_BYTES = 200 * 1024 * 1024
+MIN_VIDEO_BYTES = 75 * 1024
+VIDEO_WAIT_SECONDS = 90
 
 # Groq models (llama-3.x models were announced as deprecated for Aug 2026).
 GROQ_MODELS = ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.6-27b"]
@@ -70,7 +91,7 @@ PAGE_ICONS = {"Dashboard": "🏠", "Create Post": "✍️", "Post History": "�
               "LinkedIn Account": "🔗", "Settings": "⚙️", "About": "ℹ️"}
 
 FORM_KEYS = ["topic", "idea", "audience", "purpose", "tone", "length"]
-SNAPSHOT_KEYS = ["history", "draft"] + FORM_KEYS
+SNAPSHOT_KEYS = ["history", "draft"] + FORM_KEYS  # media is intentionally NOT carried over
 PERSIST_KEYS = ["nav", "draft", "model", "custom_model", "temperature",
                 "n_hashtags", "emoji_policy"] + FORM_KEYS
 
@@ -169,6 +190,7 @@ def init_state() -> None:
         "model": env_model if env_model in GROQ_MODELS else GROQ_MODELS[0],
         "custom_model": env_model if env_model and env_model not in GROQ_MODELS else "",
         "temperature": 0.7, "n_hashtags": 4, "emoji_policy": "Minimal",
+        "media": [], "media_ver": 0,
     }
     for key, value in defaults.items():
         if key not in s:
@@ -234,6 +256,12 @@ def escape_commentary(text: str) -> str:
     """LinkedIn 'little text' format: reserved characters must be backslash-escaped,
     otherwise the post can be truncated. '#' is left as-is so hashtags still work."""
     return _LI_RESERVED.sub(r"\\\1", text)
+
+
+def fmt_size(n: int) -> str:
+    if n >= 1024 * 1024:
+        return f"{n / (1024 * 1024):.1f} MB"
+    return f"{max(1, n // 1024)} KB"
 
 
 # --------------------------------------------------------------------------
@@ -376,6 +404,85 @@ def run_pending_action() -> None:
     except Exception as exc:  # never show tracebacks to users
         logger.error("Unexpected error in AI action: %s", type(exc).__name__)
         flash("error", "Something went wrong while generating. Please try again.")
+
+
+# --------------------------------------------------------------------------
+# Media attachments (photos / video)
+# --------------------------------------------------------------------------
+def media_kind() -> str | None:
+    """'image', 'video' or None, depending on what is currently attached."""
+    media = st.session_state.media
+    return media[0]["kind"] if media else None
+
+
+def media_summary() -> str:
+    media = st.session_state.media
+    if not media:
+        return ""
+    if media[0]["kind"] == "video":
+        return f"🎬 Video: {media[0]['name']} ({fmt_size(len(media[0]['data']))})"
+    n = len(media)
+    return f"🖼️ {n} image{'s' if n != 1 else ''} attached"
+
+
+def add_media() -> None:
+    """file_uploader callback: validate new files and store them in session state.
+    The uploader is then reset by changing its key, so it never re-adds old files."""
+    s = st.session_state
+    files = s.get(f"media_up_{s.media_ver}") or []
+    s.media_ver += 1
+    for f in files:
+        name = f.name
+        ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+        data = f.getvalue()
+        if ext in IMAGE_EXTS:
+            if len(data) > MAX_IMAGE_BYTES:
+                flash("error", f"'{name}' is larger than {fmt_size(MAX_IMAGE_BYTES)}. "
+                               "Please use a smaller image.")
+                continue
+            if media_kind() == "video":
+                flash("error", "A post can have either one video or images, not both. "
+                               "Remove the video first.")
+                continue
+            if len(s.media) >= MAX_IMAGES:
+                flash("error", f"You can attach up to {MAX_IMAGES} images.")
+                continue
+            s.media.append({"id": uuid.uuid4().hex[:8], "name": name, "kind": "image",
+                            "mime": MIME_BY_EXT[ext], "data": data, "alt": ""})
+        elif ext in VIDEO_EXTS:
+            if len(data) > MAX_VIDEO_BYTES:
+                flash("error", f"'{name}' is larger than {fmt_size(MAX_VIDEO_BYTES)}.")
+                continue
+            if len(data) < MIN_VIDEO_BYTES:
+                flash("error", f"'{name}' is too small to be a valid video.")
+                continue
+            if media_kind() == "image":
+                flash("error", "A post can have either one video or images, not both. "
+                               "Remove the images first.")
+                continue
+            if media_kind() == "video":
+                flash("info", "Only one video per post is allowed - the previous video was replaced.")
+            s.media = [{"id": uuid.uuid4().hex[:8], "name": name, "kind": "video",
+                        "mime": MIME_BY_EXT[ext], "data": data, "alt": ""}]
+        else:
+            flash("error", f"'{name}' is not supported. Use JPG, PNG, GIF or MP4.")
+
+
+def remove_media(item_id: str) -> None:
+    s = st.session_state
+    s.media = [m for m in s.media if m["id"] != item_id]
+    s.pop(f"alt_{item_id}", None)
+
+
+def clear_media() -> None:
+    st.session_state.media = []
+
+
+def set_alt(item_id: str) -> None:
+    s = st.session_state
+    for m in s.media:
+        if m["id"] == item_id:
+            m["alt"] = (s.get(f"alt_{item_id}") or "").strip()[:300]
 
 
 # --------------------------------------------------------------------------
@@ -543,8 +650,130 @@ def _publish_error(resp: requests.Response) -> str:
     return f"LinkedIn could not publish the post (error {code})." + (f" {detail}" if detail else "")
 
 
-def publish_to_linkedin(text: str) -> dict:
+# ---- LinkedIn API low-level helpers (JSON calls + raw uploads) -------------
+def _li_headers(json_body: bool = True) -> dict:
+    headers = {
+        "Authorization": f"Bearer {st.session_state.li_token}",
+        "X-Restli-Protocol-Version": "2.0.0",
+        "Linkedin-Version": li_api_version(),
+    }
+    if json_body:
+        headers["Content-Type"] = "application/json"
+    return headers
+
+
+def _li_call(method: str, url: str, json_body: dict | None = None,
+             what: str = "complete the request") -> requests.Response:
+    try:
+        resp = requests.request(method, url, headers=_li_headers(json_body is not None),
+                                json=json_body, timeout=REQUEST_TIMEOUT)
+    except requests.exceptions.Timeout:
+        raise AppError("LinkedIn took too long to respond. Please try again.")
+    except requests.exceptions.RequestException:
+        raise AppError("Network problem while contacting LinkedIn. Please try again.")
+    if resp.status_code in (200, 201):
+        return resp
+    code = resp.status_code
+    if code in (401, 403, 426, 429) or code >= 500:
+        raise AppError(_publish_error(resp))
+    detail = _api_message(resp)
+    raise AppError(f"LinkedIn could not {what} (error {code})." + (f" {detail}" if detail else ""))
+
+
+def _put_with_retry(url: str, data: bytes, headers: dict, what: str) -> requests.Response:
+    for attempt in range(3):
+        try:
+            resp = requests.put(url, data=data, headers=headers, timeout=UPLOAD_TIMEOUT)
+        except requests.exceptions.RequestException:
+            time.sleep(1.5 * (attempt + 1))
+            continue
+        if resp.status_code in (200, 201, 202, 204):
+            return resp
+        if resp.status_code < 500:
+            detail = _api_message(resp)
+            raise AppError(f"LinkedIn rejected the {what} upload (error {resp.status_code})."
+                           + (f" {detail}" if detail else ""))
+        time.sleep(1.5 * (attempt + 1))
+    raise AppError(f"Network problem while uploading the {what}. Please try again.")
+
+
+def upload_image(owner: str, item: dict) -> str:
+    """Register + upload one image, return its urn:li:image:... id."""
+    resp = _li_call("POST", f"{LINKEDIN_IMAGES_URL}?action=initializeUpload",
+                    {"initializeUploadRequest": {"owner": owner}}, "start the image upload")
+    try:
+        value = resp.json()["value"]
+        upload_url, image_urn = value["uploadUrl"], value["image"]
+    except Exception:
+        raise AppError("LinkedIn returned an unexpected response while starting the image upload.")
+    _put_with_retry(upload_url, item["data"],
+                    {"Authorization": f"Bearer {st.session_state.li_token}"}, "image")
+    return image_urn
+
+
+def _wait_for_video(video_urn: str) -> None:
+    """Poll until LinkedIn finished processing the video (or the wait time is over)."""
+    url = f"{LINKEDIN_VIDEOS_URL}/{quote(video_urn, safe='')}"
+    deadline = time.time() + VIDEO_WAIT_SECONDS
+    while time.time() < deadline:
+        try:
+            resp = requests.get(url, headers=_li_headers(False), timeout=REQUEST_TIMEOUT)
+            if resp.status_code == 200:
+                status = resp.json().get("status", "")
+                if status == "AVAILABLE":
+                    return
+                if status in ("PROCESSING_FAILED", "FAILED"):
+                    raise AppError("LinkedIn could not process this video. Try another MP4 file "
+                                   "(H.264 video, AAC audio, 3 seconds to 30 minutes).")
+        except requests.exceptions.RequestException:
+            pass
+        time.sleep(3)
+
+
+def upload_video(owner: str, item: dict, progress: Callable[[float, str], None]) -> str:
+    """Register + chunk-upload + finalize a video, return its urn:li:video:... id."""
+    data = item["data"]
+    resp = _li_call("POST", f"{LINKEDIN_VIDEOS_URL}?action=initializeUpload",
+                    {"initializeUploadRequest": {"owner": owner, "fileSizeBytes": len(data),
+                                                 "uploadCaptions": False,
+                                                 "uploadThumbnail": False}},
+                    "start the video upload")
+    try:
+        value = resp.json()["value"]
+        video_urn = value["video"]
+        upload_token = value.get("uploadToken", "")
+        instructions = value["uploadInstructions"]
+    except Exception:
+        raise AppError("LinkedIn returned an unexpected response while starting the video upload.")
+
+    part_ids: list[str] = []
+    total = len(instructions)
+    for i, ins in enumerate(instructions):
+        chunk = data[int(ins["firstByte"]): int(ins["lastByte"]) + 1]
+        progress(i / max(total, 1), f"Uploading video part {i + 1} of {total}...")
+        r = _put_with_retry(ins["uploadUrl"], chunk,
+                            {"Content-Type": "application/octet-stream",
+                             "Authorization": f"Bearer {st.session_state.li_token}"}, "video")
+        etag = r.headers.get("ETag") or r.headers.get("etag")
+        if not etag:
+            raise AppError("LinkedIn did not confirm a video part. Please try again.")
+        part_ids.append(etag)
+
+    progress(1.0, "Finishing video upload...")
+    _li_call("POST", f"{LINKEDIN_VIDEOS_URL}?action=finalizeUpload",
+             {"finalizeUploadRequest": {"video": video_urn, "uploadToken": upload_token,
+                                        "uploadedPartIds": part_ids}},
+             "finish the video upload")
+    progress(1.0, "LinkedIn is processing your video...")
+    _wait_for_video(video_urn)
+    return video_urn
+
+
+def publish_to_linkedin(text: str, media: list[dict] | None = None,
+                        progress: Callable[[float, str], None] | None = None) -> dict:
     s = st.session_state
+    media = media or []
+    progress = progress or (lambda f, m: None)
     status = li_status()
     if status == "expired":
         clear_linkedin_session()
@@ -558,9 +787,37 @@ def publish_to_linkedin(text: str) -> dict:
     member_id = (s.li_profile or {}).get("sub")
     if not member_id:
         raise AppError("Your LinkedIn member ID is missing. Please disconnect and reconnect.")
+    owner = f"urn:li:person:{member_id}"
+
+    content: dict | None = None
+    if media:
+        if media[0]["kind"] == "video":
+            progress(0.05, "Preparing video upload...")
+            video_urn = upload_video(owner, media[0],
+                                     lambda f, m: progress(0.05 + 0.8 * f, m))
+            content = {"media": {"id": video_urn}}
+        else:
+            urns = []
+            for i, item in enumerate(media):
+                progress(0.05 + 0.8 * i / len(media),
+                         f"Uploading image {i + 1} of {len(media)}...")
+                urns.append((upload_image(owner, item), item.get("alt", "")))
+            if len(urns) == 1:
+                m = {"id": urns[0][0]}
+                if urns[0][1]:
+                    m["altText"] = urns[0][1]
+                content = {"media": m}
+            else:
+                images = []
+                for urn, alt in urns:
+                    entry = {"id": urn}
+                    if alt:
+                        entry["altText"] = alt
+                    images.append(entry)
+                content = {"multiImage": {"images": images}}
 
     payload = {
-        "author": f"urn:li:person:{member_id}",
+        "author": owner,
         "commentary": escape_commentary(text),
         "visibility": "PUBLIC",
         "distribution": {"feedDistribution": "MAIN_FEED", "targetEntities": [],
@@ -568,12 +825,11 @@ def publish_to_linkedin(text: str) -> dict:
         "lifecycleState": "PUBLISHED",
         "isReshareDisabledByAuthor": False,
     }
-    headers = {
-        "Authorization": f"Bearer {s.li_token}",
-        "Content-Type": "application/json",
-        "X-Restli-Protocol-Version": "2.0.0",
-        "Linkedin-Version": li_api_version(),
-    }
+    if content:
+        payload["content"] = content
+
+    progress(0.9, "Publishing your post...")
+    headers = _li_headers(True)
     try:
         resp = requests.post(LINKEDIN_POSTS_URL, headers=headers, json=payload,
                              timeout=REQUEST_TIMEOUT)
@@ -582,6 +838,7 @@ def publish_to_linkedin(text: str) -> dict:
     except requests.exceptions.RequestException:
         raise AppError("Network problem while contacting LinkedIn. Please try again.")
     if resp.status_code in (200, 201):
+        progress(1.0, "Published!")
         urn = resp.headers.get("x-restli-id", "")
         return {"urn": urn,
                 "url": f"https://www.linkedin.com/feed/update/{urn}/" if urn else ""}
@@ -619,7 +876,21 @@ button[kind="primary"], button[data-testid="stBaseButton-primary"] {
 """
 
 
-def render_preview(text: str) -> None:
+def render_media_preview() -> None:
+    """Show attached photos / video below the post preview card."""
+    media = st.session_state.media
+    if not media:
+        return
+    if media[0]["kind"] == "video":
+        st.video(media[0]["data"], format="video/mp4")
+        return
+    cols_n = 1 if len(media) == 1 else 2 if len(media) <= 4 else 3
+    cols = st.columns(cols_n)
+    for i, item in enumerate(media):
+        cols[i % cols_n].image(item["data"], use_container_width=True)
+
+
+def render_preview(text: str, with_media: bool = True) -> None:
     profile = st.session_state.li_profile or {}
     name = profile.get("name") or "Your Name"
     picture = profile.get("picture")
@@ -643,6 +914,8 @@ def render_preview(text: str) -> None:
         '<span>Repost</span><span>Send</span></div></div>'
     )
     st.markdown(card, unsafe_allow_html=True)
+    if with_media:
+        render_media_preview()
     n, words = len(text), len(text.split())
     color = "#CF222E" if n > LINKEDIN_CHAR_LIMIT else "#57606A"
     st.markdown(f'<div style="color:{color};font-size:.85rem;margin-top:6px">'
@@ -675,15 +948,23 @@ def copy_button(text: str) -> None:
 
 @st.dialog("Confirm publishing")
 def publish_dialog(text: str) -> None:
+    s = st.session_state
     st.warning("This will publish the post below to your LinkedIn feed, visible to everyone.")
-    render_preview(text)
+    render_preview(text, with_media=False)
+    if s.media:
+        st.info(media_summary())
     c1, c2 = st.columns(2)
     if c1.button("Yes, publish now", type="primary", use_container_width=True):
+        bar = st.progress(0.0, text="Starting...")
+
+        def on_progress(frac: float, msg: str) -> None:
+            bar.progress(min(max(frac, 0.0), 1.0), text=msg)
+
         try:
-            with st.spinner("Publishing to LinkedIn..."):
-                result = publish_to_linkedin(text)
+            result = publish_to_linkedin(text, s.media, on_progress)
             link = f" [View it on LinkedIn]({result['url']})" if result["url"] else ""
             flash("success", "Your post was published to LinkedIn." + link)
+            s.media = []  # avoid accidentally re-posting the same media
         except AppError as exc:
             flash("error", str(exc))
         except Exception as exc:
@@ -697,6 +978,37 @@ def publish_dialog(text: str) -> None:
 # --------------------------------------------------------------------------
 # Pages
 # --------------------------------------------------------------------------
+def render_media_manager() -> None:
+    s = st.session_state
+    with st.container(border=True):
+        st.markdown("##### 📎 Attach photo or video (optional)")
+        st.file_uploader(
+            "Add photos (JPG, PNG, GIF) or one video (MP4)",
+            type=MEDIA_TYPES, accept_multiple_files=True,
+            key=f"media_up_{s.media_ver}", on_change=add_media,
+            help=f"Up to {MAX_IMAGES} images ({fmt_size(MAX_IMAGE_BYTES)} each) OR one MP4 video "
+                 f"(up to {fmt_size(MAX_VIDEO_BYTES)}, 3 seconds to 30 minutes). "
+                 "A post can't mix images and video.")
+        st.caption("Tip: a post can have either images or one video, not both. "
+                   "Video uploads can take a few minutes.")
+        for item in list(s.media):
+            c1, c2, c3 = st.columns([1, 4, 1.3], vertical_alignment="center")
+            if item["kind"] == "image":
+                c1.image(item["data"], width=70)
+            else:
+                c1.markdown("🎬")
+            c2.caption(f"{item['name']} · {fmt_size(len(item['data']))}")
+            if item["kind"] == "image":
+                c2.text_input("Alt text (optional, for accessibility)", value=item["alt"],
+                              key=f"alt_{item['id']}", on_change=set_alt, args=(item["id"],),
+                              placeholder="Describe the image for screen readers",
+                              label_visibility="collapsed")
+            c3.button("Remove", key=f"rm_{item['id']}", use_container_width=True,
+                      on_click=remove_media, args=(item["id"],))
+        if len(s.media) > 1:
+            st.button("Remove all media", key="rm_all", on_click=clear_media)
+
+
 def render_workspace() -> None:
     s = st.session_state
     st.subheader("Create Your LinkedIn Post")
@@ -725,6 +1037,8 @@ def render_workspace() -> None:
                      placeholder="Your generated post appears here. You can also type or paste your own.")
         has_draft = bool(s.draft.strip())
 
+        render_media_manager()
+
         st.markdown("##### AI improvement tools")
         cols = st.columns(4)
         for i, key in enumerate(PRIMARY_TOOLS):
@@ -747,7 +1061,8 @@ def render_workspace() -> None:
         status = li_status()
         too_long = len(s.draft) > LINKEDIN_CHAR_LIMIT
         can_publish = status == "connected" and has_draft and not too_long
-        if st.button("Publish to LinkedIn", type="primary", use_container_width=True,
+        label = "Publish to LinkedIn" + (" with media" if s.media else "")
+        if st.button(label, type="primary", use_container_width=True,
                      disabled=not can_publish):
             publish_dialog(s.draft)
         if status != "connected":
@@ -773,7 +1088,7 @@ def render_dashboard() -> None:
     st.markdown(
         f'<div class="lp-hero"><h1>Welcome to {APP_NAME}</h1>'
         '<p>Turn a topic, idea or rough draft into a polished LinkedIn post. Generate, refine, '
-        'preview, and publish only when you approve.</p></div>',
+        'add photos or video, preview, and publish only when you approve.</p></div>',
         unsafe_allow_html=True)
     m1, m2, m3 = st.columns(3)
     m1.metric("Posts in this session", len(s.history))
@@ -859,10 +1174,13 @@ def render_linkedin_account() -> None:
     state = register_oauth_state(snapshot)
     st.link_button("Connect LinkedIn", build_auth_url(state), type="primary")
     st.caption("LinkedIn opens in a new tab. After you approve, you return to LINKPILOT AI in that "
-               "tab and your current draft and history are carried over.")
+               "tab and your current draft and history are carried over. "
+               "Attached photos/videos are not carried over, so connect LinkedIn first and "
+               "attach your media afterwards.")
     with st.expander("What permissions are requested?"):
         st.markdown("- `openid` and `profile`: your name and photo for the preview\n"
-                    "- `w_member_social`: publish posts on your behalf, only when you confirm")
+                    "- `w_member_social`: publish posts (text, images, video) on your behalf, "
+                    "only when you confirm")
 
 
 def render_settings() -> None:
@@ -894,9 +1212,13 @@ def render_settings() -> None:
             st.caption(f"Redirect URI in use: `{redirect}` (must match your LinkedIn app exactly)")
     with st.container(border=True):
         st.markdown("##### Session")
-        if st.button("Clear post history"):
+        c1, c2 = st.columns(2)
+        if c1.button("Clear post history"):
             s.history = []
             st.success("History cleared.")
+        if c2.button("Clear attached media"):
+            s.media = []
+            st.success("Media cleared.")
 
 
 def render_about() -> None:
@@ -906,17 +1228,20 @@ def render_about() -> None:
         "**How it works**\n"
         "1. Describe your topic, audience, purpose, tone and length.\n"
         "2. The Groq-hosted AI model drafts the post.\n"
-        "3. Edit it, use the improvement tools, and check the live preview.\n"
+        "3. Edit it, use the improvement tools, attach photos or a video, and check the live preview.\n"
         "4. Connect LinkedIn (official OAuth 2.0) and publish after an explicit confirmation.\n\n"
         "**Privacy and safety**\n"
         "- Secrets stay in Streamlit Secrets; your LinkedIn token is kept only in your session "
         "memory and never displayed or logged.\n"
+        "- Your photos and videos stay in your session memory and are sent only to LinkedIn "
+        "when you confirm publishing.\n"
         "- Nothing is ever published automatically.\n"
         "- Only the official LinkedIn API is used, with no scraping or browser automation.\n\n"
         "**Limitations**\n"
-        "- Publishes text posts to your personal profile.\n"
+        f"- Publishes text posts, up to {MAX_IMAGES} images (JPG/PNG/GIF) or one MP4 video "
+        "to your personal profile. Images and video can't be mixed in one post.\n"
         "- LinkedIn tokens last about 60 days and cannot be refreshed; reconnect when they expire.\n"
-        "- History is session-based and not stored permanently.")
+        "- History and attached media are session-based and not stored permanently.")
 
 
 # --------------------------------------------------------------------------
@@ -938,6 +1263,8 @@ def render_sidebar() -> None:
         else:
             st.caption("⚪ LinkedIn: not connected")
         st.caption(f"AI model: {effective_model()}")
+        if st.session_state.media:
+            st.caption(media_summary())
 
 
 def main() -> None:
